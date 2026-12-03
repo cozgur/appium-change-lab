@@ -15,15 +15,16 @@ verified Appium 4 facts, which are the source of truth.
 - CP0: two pinned automation stacks (Appium 3 and Appium 4 lines), each with its own APPIUM_HOME, lockfile and recorded `stack.json`; an Android emulator job in CI (API 34, x86_64); one smoke scenario (`settings-smoke`) that passes on both stacks.
 - CP1: a client-agnostic recording WebDriver proxy that writes one JSONL line per exchange, and trace normalization ([docs/normalization.md](docs/normalization.md)). Before every run, device state is reset outside the trace. On failure, a screenshot, the page source and the server log are captured.
 
+- CP2: trace diff (first request or response divergence, with a cross-stack ignore-rules file in `config/`), the verdict table from [docs/brief.md](docs/brief.md) including "no regression, behaviour change", and a 2×2 matrix runner (4 cells × 5 runs) that writes `verdict.json`.
+
 **Planned (not built yet):**
 
 | Checkpoint | Scope |
 |---|---|
-| CP2 | Trace diff (first divergent step) and rule-based verdicts |
 | CP3 | Demo app with seeded faults, five scenarios, ground truth and an accuracy table |
 | CP4 | Static HTML report; optional AI narration that cites recorded evidence |
 
-There is no trace diff, no verdict and no report yet.
+There is no demo app and no HTML report yet. CP2 runs use the system Settings app as both the "old" and the "new" build.
 
 ## Stacks
 
@@ -45,6 +46,7 @@ npm run typecheck && npm test
 node src/cli.ts run --scenario settings-smoke --stack all --repeat 2   # through the recording proxy
 node src/cli.ts run --scenario settings-smoke --stack all --no-proxy   # direct, no trace
 node src/cli.ts check-determinism --dir runs/<timestamp>
+node src/cli.ts matrix --scenario firstmatch-empty --repeat 5      # 4 cells x 5 runs -> verdict.json
 ```
 
 Results go to `runs/<timestamp>/<scenario>/<stack>/<mode>-<n>/`: `result.json` (assertions,
