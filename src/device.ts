@@ -15,7 +15,7 @@ export interface EnvironmentFingerprint {
   buildFingerprint: string;
   buildType: string;
   buildTags: string;
-  /** Whether com.android.vending is installed; distinguishes google_apis from playstore images. */
+  /** Whether com.android.vending is installed (recorded only; google_apis images have it too). */
   hasPlayStore: boolean;
   serial: string;
 }
@@ -48,10 +48,17 @@ export async function singleDeviceSerial(): Promise<string> {
   return ready[0] as string;
 }
 
-/** Image flavour: both google_apis and playstore images use the sdk_gphone product name. */
-function imageFlavour(productName: string, hasPlayStore: boolean): string {
+/**
+ * Image flavour. google_apis and playstore images share the sdk_gphone product name, and
+ * API 34 google_apis images also ship com.android.vending (seen in CI), so Play Store
+ * presence does not separate them. Playstore images are user/release-keys builds;
+ * google_apis images are userdebug/dev-keys.
+ */
+function imageFlavour(productName: string, buildType: string, buildTags: string): string {
   if (!productName.includes('gphone')) return `unknown(${productName})`;
-  return hasPlayStore ? 'google_apis_playstore' : 'google_apis';
+  if (buildType === 'user' && buildTags === 'release-keys') return 'google_apis_playstore';
+  if (buildType === 'userdebug' && buildTags === 'dev-keys') return 'google_apis';
+  return `unknown(${productName};${buildType};${buildTags})`;
 }
 
 async function packageInstalled(serial: string, pkg: string): Promise<boolean> {
@@ -74,7 +81,7 @@ export async function environmentFingerprint(serial: string): Promise<Environmen
     abi,
     apiLevel,
     androidRelease,
-    systemImage: `android-${apiLevel};${imageFlavour(productName, hasPlayStore)};${abi}`,
+    systemImage: `android-${apiLevel};${imageFlavour(productName, buildType, buildTags)};${abi}`,
     buildFingerprint,
     buildType,
     buildTags,
@@ -108,6 +115,10 @@ export async function forceStop(serial: string, pkg: string): Promise<void> {
 export async function installedVersions(serial: string, pkgs: readonly string[]): Promise<Record<string, string | null>> {
   const out: Record<string, string | null> = {};
   for (const pkg of pkgs) {
+    if (!(await packageInstalled(serial, pkg))) {
+      out[pkg] = null;
+      continue;
+    }
     const dump = await adb(['shell', 'dumpsys', 'package', pkg], serial);
     out[pkg] = /versionName=(\S+)/.exec(dump)?.[1] ?? null;
   }

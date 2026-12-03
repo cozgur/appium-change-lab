@@ -78,7 +78,7 @@ jobs:
           disable-animations: true
           script: |
             mkdir -p runs/ci
-            { $ANDROID_HOME/emulator/emulator -version | head -1; grep -E 'Pkg.Revision|Pkg.Desc' $ANDROID_HOME/system-images/android-${{ env.API_LEVEL }}/${{ env.TARGET }}/${{ env.ARCH }}/source.properties; } > runs/ci/emulator.txt
+            { $ANDROID_HOME/emulator/emulator -version 2>&1 | grep -m1 'emulator version'; grep -E 'Pkg.Revision|Pkg.Desc' $ANDROID_HOME/system-images/android-${{ env.API_LEVEL }}/${{ env.TARGET }}/${{ env.ARCH }}/source.properties; } > runs/ci/emulator.txt
             node src/cli.ts run --scenario settings-smoke --stack all --out runs/ci
 
       - name: Upload run artifacts
