@@ -10,6 +10,7 @@ const SETTINGS_PACKAGE = 'com.android.settings';
 export const settingsSmoke: Scenario = {
   name: 'settings-smoke',
   description: 'Launch Settings, verify the foreground package and a home-screen entry.',
+  resetPackages: [SETTINGS_PACKAGE],
   capabilities: {
     platformName: 'Android',
     'appium:automationName': 'UiAutomator2',

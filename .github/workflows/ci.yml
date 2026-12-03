@@ -76,7 +76,10 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: node src/cli.ts run --scenario settings-smoke --stack all --out runs/ci
+          script: |
+            mkdir -p runs/ci
+            { $ANDROID_HOME/emulator/emulator -version | head -1; grep -E 'Pkg.Revision|Pkg.Desc' $ANDROID_HOME/system-images/android-${{ env.API_LEVEL }}/${{ env.TARGET }}/${{ env.ARCH }}/source.properties; } > runs/ci/emulator.txt
+            node src/cli.ts run --scenario settings-smoke --stack all --out runs/ci
 
       - name: Upload run artifacts
         if: always()

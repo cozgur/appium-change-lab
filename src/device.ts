@@ -13,6 +13,10 @@ export interface EnvironmentFingerprint {
   /** Derived from build props, e.g. "android-34;google_apis;x86_64". */
   systemImage: string;
   buildFingerprint: string;
+  buildType: string;
+  buildTags: string;
+  /** Whether com.android.vending is installed; distinguishes google_apis from playstore images. */
+  hasPlayStore: boolean;
   serial: string;
 }
 
@@ -44,29 +48,68 @@ export async function singleDeviceSerial(): Promise<string> {
   return ready[0] as string;
 }
 
-/** Image flavour inferred from build props; google_apis images carry the gphone product name. */
-function imageFlavour(productName: string, buildTags: string): string {
-  if (productName.includes('gphone') && productName.includes('playstore')) return 'google_apis_playstore';
-  if (productName.includes('gphone')) return 'google_apis';
-  return `unknown(${productName};${buildTags})`;
+/** Image flavour: both google_apis and playstore images use the sdk_gphone product name. */
+function imageFlavour(productName: string, hasPlayStore: boolean): string {
+  if (!productName.includes('gphone')) return `unknown(${productName})`;
+  return hasPlayStore ? 'google_apis_playstore' : 'google_apis';
+}
+
+async function packageInstalled(serial: string, pkg: string): Promise<boolean> {
+  return (await adb(['shell', 'pm', 'list', 'packages', pkg], serial)).split('\n').some((l) => l.trim() === `package:${pkg}`);
 }
 
 export async function environmentFingerprint(serial: string): Promise<EnvironmentFingerprint> {
   const prop = (name: string) => adb(['shell', 'getprop', name], serial);
-  const [abi, apiLevel, androidRelease, buildFingerprint, productName, buildTags] = await Promise.all([
+  const [abi, apiLevel, androidRelease, buildFingerprint, productName, buildType, buildTags, hasPlayStore] = await Promise.all([
     prop('ro.product.cpu.abi'),
     prop('ro.build.version.sdk'),
     prop('ro.build.version.release'),
     prop('ro.build.fingerprint'),
     prop('ro.product.name'),
+    prop('ro.build.type'),
     prop('ro.build.tags'),
+    packageInstalled(serial, 'com.android.vending'),
   ]);
   return {
     abi,
     apiLevel,
     androidRelease,
-    systemImage: `android-${apiLevel};${imageFlavour(productName, buildTags)};${abi}`,
+    systemImage: `android-${apiLevel};${imageFlavour(productName, hasPlayStore)};${abi}`,
     buildFingerprint,
+    buildType,
+    buildTags,
+    hasPlayStore,
     serial,
   };
+}
+
+/**
+ * Device-side helper apps installed by the driver. Each stack ships its own versions, and
+ * the driver upgrades but never downgrades them, so they are removed before every run.
+ * Otherwise a run's setup path and helper versions depend on which stack ran before.
+ */
+export const APPIUM_HELPER_PACKAGES = [
+  'io.appium.settings',
+  'io.appium.uiautomator2.server',
+  'io.appium.uiautomator2.server.test',
+] as const;
+
+export async function removeAppiumHelpers(serial: string): Promise<void> {
+  for (const pkg of APPIUM_HELPER_PACKAGES) {
+    if (await packageInstalled(serial, pkg)) await adb(['uninstall', pkg], serial);
+  }
+}
+
+export async function forceStop(serial: string, pkg: string): Promise<void> {
+  await adb(['shell', 'am', 'force-stop', pkg], serial);
+}
+
+/** versionName of each package as installed on the device, or null when absent. */
+export async function installedVersions(serial: string, pkgs: readonly string[]): Promise<Record<string, string | null>> {
+  const out: Record<string, string | null> = {};
+  for (const pkg of pkgs) {
+    const dump = await adb(['shell', 'dumpsys', 'package', pkg], serial);
+    out[pkg] = /versionName=(\S+)/.exec(dump)?.[1] ?? null;
+  }
+  return out;
 }

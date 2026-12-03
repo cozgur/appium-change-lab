@@ -18,7 +18,9 @@ for (const id of STACK_IDS) {
   });
 }
 
-test('both stacks pin the same Node and client, so neither co-varies', () => {
+// Declared pins only. The Node actually used is enforced at run time: the CLI refuses any Node
+// but .nvmrc, and Appium runs under the CLI's own process.execPath (recorded as runtime.node).
+test('both stack.json files declare the same pinned Node and client', () => {
   const [a, b] = STACK_IDS.map(collectStackInfo);
   assert.equal(a?.node, pinnedNodeVersion());
   assert.equal(a?.node, b?.node);
