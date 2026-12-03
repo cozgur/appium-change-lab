@@ -1,44 +1,11 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { remote } from 'webdriverio';
 import { SCENARIOS } from '../scenarios/index.ts';
-import type { Assertion, Scenario } from '../scenarios/types.ts';
-import { startAppium, type AppiumServer } from './appium-server.ts';
-import {
-  APPIUM_HELPER_PACKAGES,
-  environmentFingerprint,
-  forceStop,
-  installedVersions,
-  removeAppiumHelpers,
-  singleDeviceSerial,
-  type EnvironmentFingerprint,
-} from './device.ts';
+import { checkDeterminism } from './determinism.ts';
 import { RUNS_DIR } from './paths.ts';
-import { assertPinnedNode, collectStackInfo, isStackId, STACK_IDS, writeStackInfo, type StackId, type StackInfo } from './stack.ts';
-
-interface CellResult {
-  scenario: string;
-  stack: StackInfo;
-  /** Node actually running the CLI and the Appium child (process.execPath). */
-  runtime: { node: string };
-  environment?: EnvironmentFingerprint;
-  /** versionName of the driver's helper apps on the device after session start. */
-  devicePackages?: Record<string, string | null>;
-  startedAt: string;
-  durationMs: number;
-  status: 'pass' | 'fail';
-  assertions: Assertion[];
-  /** Root cause when the run could not complete (startup, session, or a step threw). */
-  error?: string;
-  /** Failure while ending the session; recorded separately so it never hides `error`. */
-  cleanupError?: string;
-  serverLog: string;
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-}
+import { runOnce, type RunMode } from './runner.ts';
+import { assertPinnedNode, isStackId, STACK_IDS, writeStackInfo, type StackId } from './stack.ts';
 
 function parseStacks(value: string | undefined): StackId[] {
   if (!value || value === 'all') return [...STACK_IDS];
@@ -50,87 +17,30 @@ function parseStacks(value: string | undefined): StackId[] {
   return ids as StackId[];
 }
 
-function parsePort(value: string): number {
-  const port = Number(value);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid --port "${value}".`);
-  return port;
+function parsePositiveInt(name: string, value: string, max: number): number {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > max) throw new Error(`Invalid --${name} "${value}".`);
+  return n;
 }
 
-/** Puts the device in the same state before every run. Runs outside any recorded traffic. */
-async function resetDevice(serial: string, scenario: Scenario): Promise<void> {
-  await removeAppiumHelpers(serial);
-  for (const pkg of scenario.resetPackages) await forceStop(serial, pkg);
-}
-
-async function runCell(scenario: Scenario, stackId: StackId, outDir: string, port: number): Promise<CellResult> {
-  const cellDir = join(outDir, scenario.name, stackId);
-  mkdirSync(cellDir, { recursive: true });
-  const stack = collectStackInfo(stackId);
-  const startedAt = new Date();
-  const result: CellResult = {
-    scenario: scenario.name,
-    stack,
-    runtime: { node: process.version },
-    startedAt: startedAt.toISOString(),
-    durationMs: 0,
-    status: 'fail',
-    assertions: [],
-    serverLog: 'server.log',
-  };
-
-  let server: AppiumServer | undefined;
-  try {
-    const serial = await singleDeviceSerial();
-    result.environment = await environmentFingerprint(serial);
-    await resetDevice(serial, scenario);
-    server = await startAppium({
-      stack: stackId,
-      port,
-      logFile: join(cellDir, 'server.log'),
-      expectedVersion: stack.packages.appium?.[0] ?? '',
-    });
-    const browser = await remote({
-      hostname: '127.0.0.1',
-      port,
-      path: '/',
-      logLevel: 'warn',
-      connectionRetryCount: 0,
-      // Longer than any install timeout in scenario capabilities, so the server reports first.
-      connectionRetryTimeout: 300_000,
-      capabilities: { ...scenario.capabilities, 'appium:udid': serial },
-    });
-    try {
-      result.devicePackages = await installedVersions(serial, APPIUM_HELPER_PACKAGES);
-      result.assertions = await scenario.run(browser);
-    } catch (err) {
-      result.error = errorText(err);
-    }
-    try {
-      await browser.deleteSession();
-    } catch (err) {
-      result.cleanupError = errorText(err);
-    }
-  } catch (err) {
-    result.error = errorText(err);
-  } finally {
-    if (server) await server.stop();
-  }
-
-  result.status = !result.error && result.assertions.length > 0 && result.assertions.every((a) => a.pass) ? 'pass' : 'fail';
-  result.durationMs = Date.now() - startedAt.getTime();
-  writeFileSync(join(cellDir, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
-  return result;
-}
+const USAGE = `Usage:
+  acl stack-info [--stack a|b|all]
+  acl run --scenario <name> [--stack a|b|all] [--repeat n] [--no-proxy] [--out dir] [--port n]
+  acl check-determinism --dir <run dir>`;
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   const { values } = parseArgs({
     args: rest,
+    allowNegative: true,
     options: {
       stack: { type: 'string' },
       scenario: { type: 'string' },
       out: { type: 'string' },
+      dir: { type: 'string' },
       port: { type: 'string', default: '4723' },
+      repeat: { type: 'string', default: '1' },
+      proxy: { type: 'boolean', default: true },
     },
   });
 
@@ -148,22 +58,55 @@ async function main(argv: string[]): Promise<number> {
       const scenario = values.scenario ? SCENARIOS[values.scenario] : undefined;
       if (!scenario) throw new Error(`--scenario must be one of: ${Object.keys(SCENARIOS).join(', ')}.`);
       const stacks = parseStacks(values.stack);
-      const port = parsePort(values.port);
+      const port = parsePositiveInt('port', values.port, 65535);
+      const repeat = parsePositiveInt('repeat', values.repeat, 50);
+      const mode: RunMode = values.proxy ? 'proxy' : 'direct';
       const outDir = values.out ?? join(RUNS_DIR, new Date().toISOString().replace(/[:.]/g, '-'));
       let failed = 0;
-      for (const id of stacks) {
-        const result = await runCell(scenario, id, outDir, port);
-        console.log(`[${id}] ${scenario.name}: ${result.status.toUpperCase()} (${result.durationMs} ms)`);
-        for (const a of result.assertions) console.log(`  ${a.pass ? 'ok  ' : 'FAIL'} ${a.name}${a.detail ? ` (${a.detail})` : ''}`);
-        if (result.error) console.log(`  error: ${result.error}`);
-        if (result.cleanupError) console.log(`  cleanup error: ${result.cleanupError}`);
-        if (result.status !== 'pass') failed++;
+      // Stacks are interleaved (a, b, a, b) so leftover device state would show up as nondeterminism.
+      for (let r = 1; r <= repeat; r++) {
+        for (const id of stacks) {
+          const runName = `${mode}-${r}`;
+          const result = await runOnce({ scenario, stackId: id, runDir: join(outDir, scenario.name, id, runName), port, mode });
+          console.log(`[${id} ${runName}] ${scenario.name}: ${result.status.toUpperCase()} (${result.durationMs} ms)`);
+          for (const a of result.assertions) console.log(`  ${a.pass ? 'ok  ' : 'FAIL'} ${a.name}${a.detail ? ` (${a.detail})` : ''}`);
+          if (result.error) console.log(`  error: ${result.error}`);
+          if (result.cleanupError) console.log(`  cleanup error: ${result.cleanupError}`);
+          if (result.captureError) console.log(`  capture error: ${result.captureError}`);
+          if (result.status !== 'pass') failed++;
+        }
       }
       console.log(`results: ${outDir}`);
       return failed === 0 ? 0 : 1;
     }
+    case 'check-determinism': {
+      if (!values.dir) throw new Error('--dir is required.');
+      const cells = checkDeterminism(values.dir);
+      writeFileSync(join(values.dir, 'determinism.json'), `${JSON.stringify(cells, null, 2)}\n`);
+      let bad = 0;
+      for (const c of cells) {
+        const label = `${c.scenario}/${c.stack} (${c.runs.join(', ')})`;
+        if (c.identical) {
+          console.log(`identical   ${label}`);
+          continue;
+        }
+        bad++;
+        console.log(`DIFFERENT   ${label}${c.problem ? `: ${c.problem}` : ''}`);
+        if (c.firstDifference) {
+          const d = c.firstDifference;
+          console.log(`  first difference vs ${d.against}, line ${d.line}:`);
+          console.log(`  - ${d.expected.slice(0, 600)}`);
+          console.log(`  + ${d.actual.slice(0, 600)}`);
+        }
+      }
+      if (cells.length === 0) {
+        console.log('no cells found');
+        return 1;
+      }
+      return bad === 0 ? 0 : 1;
+    }
     default:
-      console.error('Usage: acl <stack-info|run> [--stack a|b|all] [--scenario name] [--out dir] [--port n]');
+      console.error(USAGE);
       return 2;
   }
 }

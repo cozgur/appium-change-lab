@@ -111,7 +111,10 @@ export async function forceStop(serial: string, pkg: string): Promise<void> {
   await adb(['shell', 'am', 'force-stop', pkg], serial);
 }
 
-/** versionName of each package as installed on the device, or null when absent. */
+/**
+ * Installed version per package: versionName, or "code:<versionCode>" when the package has no
+ * versionName (the uiautomator2 test APK reports versionName=null), or null when not installed.
+ */
 export async function installedVersions(serial: string, pkgs: readonly string[]): Promise<Record<string, string | null>> {
   const out: Record<string, string | null> = {};
   for (const pkg of pkgs) {
@@ -120,7 +123,9 @@ export async function installedVersions(serial: string, pkgs: readonly string[])
       continue;
     }
     const dump = await adb(['shell', 'dumpsys', 'package', pkg], serial);
-    out[pkg] = /versionName=(\S+)/.exec(dump)?.[1] ?? null;
+    const name = /versionName=(\S+)/.exec(dump)?.[1];
+    const code = /versionCode=(\d+)/.exec(dump)?.[1];
+    out[pkg] = name && name !== 'null' ? name : code ? `code:${code}` : null;
   }
   return out;
 }

@@ -13,6 +13,9 @@ env:
   API_LEVEL: 34
   TARGET: google_apis
   ARCH: x86_64
+  # Emulator binary 37.3.10.0, recorded in runs/ci/emulator.txt by an earlier CI run.
+  # The system image revision cannot be pinned through sdkmanager; it is recorded only.
+  EMULATOR_BUILD: 16970787
 
 jobs:
   checks:
@@ -51,7 +54,7 @@ jobs:
           path: |
             ~/.android/avd/*
             ~/.android/adb*
-          key: avd-${{ env.API_LEVEL }}-${{ env.TARGET }}-${{ env.ARCH }}
+          key: avd-${{ env.API_LEVEL }}-${{ env.TARGET }}-${{ env.ARCH }}-emu${{ env.EMULATOR_BUILD }}
 
       - name: Create AVD snapshot for caching
         if: steps.avd-cache.outputs.cache-hit != 'true'
@@ -61,25 +64,29 @@ jobs:
           target: ${{ env.TARGET }}
           arch: ${{ env.ARCH }}
           profile: pixel_6
+          emulator-build: ${{ env.EMULATOR_BUILD }}
           force-avd-creation: false
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: false
           script: echo "Generated AVD snapshot for caching."
 
-      - name: Run settings-smoke on both stacks
+      - name: Run settings-smoke (2x proxied, 1x direct per stack) and check determinism
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: ${{ env.API_LEVEL }}
           target: ${{ env.TARGET }}
           arch: ${{ env.ARCH }}
           profile: pixel_6
+          emulator-build: ${{ env.EMULATOR_BUILD }}
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
             mkdir -p runs/ci
-            { $ANDROID_HOME/emulator/emulator -version 2>&1 | grep -m1 'emulator version'; grep -E 'Pkg.Revision|Pkg.Desc' $ANDROID_HOME/system-images/android-${{ env.API_LEVEL }}/${{ env.TARGET }}/${{ env.ARCH }}/source.properties; } > runs/ci/emulator.txt
-            node src/cli.ts run --scenario settings-smoke --stack all --out runs/ci
+            { grep -E 'Pkg.Revision' $ANDROID_HOME/emulator/source.properties | sed 's/^/emulator /'; grep -E 'Pkg.Revision|Pkg.Desc' $ANDROID_HOME/system-images/android-${{ env.API_LEVEL }}/${{ env.TARGET }}/${{ env.ARCH }}/source.properties; } > runs/ci/emulator.txt
+            node src/cli.ts run --scenario settings-smoke --stack all --repeat 2 --out runs/ci
+            node src/cli.ts run --scenario settings-smoke --stack all --no-proxy --out runs/ci
+            node src/cli.ts check-determinism --dir runs/ci
 
       - name: Upload run artifacts
         if: always()

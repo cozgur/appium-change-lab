@@ -10,23 +10,20 @@ verified Appium 4 facts, which are the source of truth.
 
 ## Status
 
-**What exists now (CP0):**
+**What exists now:**
 
-- Two pinned automation stacks (Appium 3 and Appium 4 lines), each with its own APPIUM_HOME, lockfile and recorded `stack.json`.
-- A CLI that runs one scenario per stack and records assertions, stack versions, the environment fingerprint and the server log.
-- One smoke scenario (`settings-smoke`) that passes on both stacks.
-- CI: typecheck, unit tests, and an Android emulator job (API 34, x86_64).
+- CP0: two pinned automation stacks (Appium 3 and Appium 4 lines), each with its own APPIUM_HOME, lockfile and recorded `stack.json`; an Android emulator job in CI (API 34, x86_64); one smoke scenario (`settings-smoke`) that passes on both stacks.
+- CP1: a client-agnostic recording WebDriver proxy that writes one JSONL line per exchange, and trace normalization ([docs/normalization.md](docs/normalization.md)). Before every run, device state is reset outside the trace. On failure, a screenshot, the page source and the server log are captured.
 
 **Planned (not built yet):**
 
 | Checkpoint | Scope |
 |---|---|
-| CP1 | Recording WebDriver proxy and trace normalization |
 | CP2 | Trace diff (first divergent step) and rule-based verdicts |
 | CP3 | Demo app with seeded faults, five scenarios, ground truth and an accuracy table |
 | CP4 | Static HTML report; optional AI narration that cites recorded evidence |
 
-There is no traffic diff, no verdict and no report yet.
+There is no trace diff, no verdict and no report yet.
 
 ## Stacks
 
@@ -45,8 +42,11 @@ Requires Node 24.22.2 (`.nvmrc`), `ANDROID_HOME`, and exactly one booted Android
 ```sh
 npm ci && npm run stacks:install
 npm run typecheck && npm test
-node src/cli.ts run --scenario settings-smoke --stack all
+node src/cli.ts run --scenario settings-smoke --stack all --repeat 2   # through the recording proxy
+node src/cli.ts run --scenario settings-smoke --stack all --no-proxy   # direct, no trace
+node src/cli.ts check-determinism --dir runs/<timestamp>
 ```
 
-Results go to `runs/<timestamp>/<scenario>/<stack>/`: `result.json` (assertions,
-stack versions, environment fingerprint) and `server.log`.
+Results go to `runs/<timestamp>/<scenario>/<stack>/<mode>-<n>/`: `result.json` (assertions,
+stack versions, environment fingerprint, helper app versions), `server.log`, and for proxied runs
+`trace.jsonl` (raw) and `trace.normalized.jsonl`. Failed runs also get `screenshot.png` and `source.xml`.

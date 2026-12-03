@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { normalizeTrace, serializeNormalized, W3C_ELEMENT_KEY, type NormalizedExchange } from '../src/normalize/normalize.ts';
+import type { Exchange, TraceHeader, TraceLine } from '../src/trace/types.ts';
+
+const SESSION = '6106b99c-e10c-48b7-8d3b-6504a9c1ffc2';
+const EL1 = '00000000-0000-0011-ffff-ffff0000002a';
+const EL2 = '00000000-0000-0011-ffff-ffff0000002b';
+
+const header: TraceHeader = {
+  type: 'header',
+  traceVersion: 1,
+  scenario: 'unit',
+  stack: {
+    id: 'a',
+    appiumHome: 'stacks/a',
+    node: '24.22.2',
+    client: { webdriverio: '10.2.0' },
+    packages: { appium: ['3.9.1'] },
+    lockfileSha256: 'x',
+  },
+  environment: {
+    abi: 'x86_64',
+    apiLevel: '34',
+    androidRelease: '14',
+    systemImage: 'android-34;google_apis;x86_64',
+    buildFingerprint: 'fp',
+    buildType: 'userdebug',
+    buildTags: 'dev-keys',
+    hasPlayStore: false,
+    serial: 'emulator-5554',
+  },
+  endpoints: { proxy: '127.0.0.1:51234', server: '127.0.0.1:4723' },
+};
+
+let seq = 0;
+function ex(method: string, path: string, req: unknown, status: number, res: unknown, extra: Partial<Exchange> = {}): Exchange {
+  const text = (v: unknown) => (typeof v === 'string' ? v : v === undefined ? '' : JSON.stringify(v));
+  return {
+    type: 'exchange',
+    seq: ++seq,
+    method,
+    path,
+    requestHeaders: { 'content-type': 'application/json' },
+    requestBody: { encoding: 'utf8', text: text(req) },
+    status,
+    responseBody: { encoding: 'utf8', text: text(res) },
+    startTime: new Date(1_800_000_000_000 + seq).toISOString(),
+    durationMs: 10 + seq,
+    ...extra,
+  };
+}
+
+function newSession(): Exchange {
+  return ex('POST', '/session', { capabilities: { alwaysMatch: { platformName: 'Android' } } }, 200, {
+    value: { sessionId: SESSION, capabilities: { platformName: 'Android', systemPort: 8200 } },
+  });
+}
+
+function exchanges(lines: TraceLine[]): NormalizedExchange[] {
+  return normalizeTrace([header, ...lines]).filter((l): l is NormalizedExchange => l.type === 'exchange');
+}
+
+test('N1: session id from New Session is replaced in paths and bodies', () => {
+  const [, cmd] = exchanges([
+    newSession(),
+    ex('POST', `/session/${SESSION}/execute/sync`, { script: 'mobile: x', args: [SESSION] }, 200, { value: null }),
+  ]);
+  assert.equal(cmd?.path, '/session/<session>/execute/sync');
+  assert.deepEqual(cmd?.request, { json: { script: 'mobile: x', args: ['<session>'] } });
+});
+
+test('N1: legacy top-level sessionId is also recognized', () => {
+  const [, cmd] = exchanges([
+    ex('POST', '/session', {}, 200, { sessionId: SESSION, status: 0, value: {} }),
+    ex('GET', `/session/${SESSION}/source`, undefined, 200, { value: '<hierarchy/>' }),
+  ]);
+  assert.equal(cmd?.path, '/session/<session>/source');
+});
+
+test('N2: element ids become <el:N> in first-seen order, everywhere', () => {
+  const lines = exchanges([
+    newSession(),
+    ex('POST', `/session/${SESSION}/elements`, { using: 'xpath', value: '//a' }, 200, {
+      value: [{ [W3C_ELEMENT_KEY]: EL2 }, { [W3C_ELEMENT_KEY]: EL1, ELEMENT: EL1 }],
+    }),
+    ex('GET', `/session/${SESSION}/element/${EL1}/displayed`, undefined, 200, { value: true }),
+    ex('POST', `/session/${SESSION}/execute/sync`, { script: 's', args: [{ [W3C_ELEMENT_KEY]: EL2 }] }, 200, { value: null }),
+  ]);
+  assert.deepEqual(lines[1]?.response, {
+    json: { value: [{ [W3C_ELEMENT_KEY]: '<el:1>' }, { [W3C_ELEMENT_KEY]: '<el:2>', ELEMENT: '<el:2>' }] },
+  });
+  assert.equal(lines[2]?.path, '/session/<session>/element/<el:2>/displayed');
+  assert.deepEqual(lines[3]?.request, { json: { script: 's', args: [{ [W3C_ELEMENT_KEY]: '<el:1>' }] } });
+});
+
+test('N3: proxy and server host:port become placeholders, other ports stay', () => {
+  const lines = normalizeTrace([
+    header,
+    newSession(),
+    ex('GET', `/session/${SESSION}/url`, undefined, 200, { value: 'ws://127.0.0.1:4723/bidi and 127.0.0.1:51234 and 127.0.0.1:8200' }),
+  ]);
+  const h = lines[0] as TraceHeader;
+  assert.deepEqual(h.endpoints, { proxy: '<proxy>', server: '<server>' });
+  const last = lines[2] as NormalizedExchange;
+  assert.deepEqual(last.response, { json: { value: 'ws://<server>/bidi and <proxy> and 127.0.0.1:8200' } });
+  // Capability values are not touched (systemPort stays 8200).
+  assert.deepEqual((lines[1] as NormalizedExchange).response, {
+    json: { value: { sessionId: '<session>', capabilities: { platformName: 'Android', systemPort: 8200 } } },
+  });
+});
+
+test('N4: startTime and durationMs are dropped; nothing else is', () => {
+  const [line] = exchanges([newSession()]);
+  assert.ok(line);
+  assert.equal('startTime' in line, false);
+  assert.equal('durationMs' in line, false);
+  assert.deepEqual(Object.keys(line), ['type', 'seq', 'method', 'path', 'requestHeaders', 'request', 'status', 'response']);
+});
+
+test('N4: two traces that differ only in timing normalize to identical bytes', () => {
+  seq = 100;
+  const a = [header, newSession(), ex('GET', `/session/${SESSION}/source`, undefined, 200, { value: 'x' })];
+  const b = a.map((l) => (l.type === 'exchange' ? { ...l, startTime: '2030-01-01T00:00:00.000Z', durationMs: 999 } : l));
+  assert.equal(serializeNormalized(normalizeTrace(a)), serializeNormalized(normalizeTrace(b)));
+});
+
+test('N5: screenshot payloads (window and element) become <screenshot>', () => {
+  const lines = exchanges([
+    newSession(),
+    ex('GET', `/session/${SESSION}/screenshot`, undefined, 200, { value: 'iVBORw0KGgo=' }),
+    ex('GET', `/session/${SESSION}/element/${EL1}/screenshot`, undefined, 200, { value: 'iVBORw0KGgo=' }),
+  ]);
+  assert.deepEqual(lines[1]?.response, { json: { value: '<screenshot>' } });
+  assert.deepEqual(lines[2]?.response, { json: { value: '<screenshot>' } });
+});
+
+test('N6: page source becomes <source>', () => {
+  const [, src] = exchanges([newSession(), ex('GET', `/session/${SESSION}/source`, undefined, 200, { value: '<hierarchy/>' })]);
+  assert.deepEqual(src?.response, { json: { value: '<source>' } });
+});
+
+test('N5/N6: error responses on those routes are not masked', () => {
+  const [, src] = exchanges([
+    newSession(),
+    ex('GET', `/session/${SESSION}/source`, undefined, 404, { value: { error: 'invalid session id', message: 'gone', stacktrace: 'at x' } }),
+  ]);
+  assert.deepEqual(src?.response, { json: { value: { error: 'invalid session id', message: 'gone', stacktrace: '<stacktrace>' } } });
+});
+
+test('N7: stacktrace is masked, error and message are kept', () => {
+  const [, err] = exchanges([
+    newSession(),
+    ex('POST', `/session/${SESSION}/timeouts`, { implicit: '5000' }, 400, {
+      value: { error: 'invalid argument', message: `bad value in session ${SESSION}`, stacktrace: 'Error: x\n at y' },
+    }),
+  ]);
+  assert.equal(err?.status, 400);
+  assert.deepEqual(err?.response, {
+    json: { value: { error: 'invalid argument', message: 'bad value in session <session>', stacktrace: '<stacktrace>' } },
+  });
+});
+
+test('non-JSON and malformed bodies are kept as text; non-UTF-8 stays base64', () => {
+  const lines = exchanges([
+    newSession(),
+    ex('POST', `/session/${SESSION}/timeouts`, '{"implicit": 5000', 400, 'Bad Request'),
+    ex('POST', `/session/${SESSION}/x`, undefined, 200, { value: null }, { requestBody: { encoding: 'base64', text: '//79' } }),
+  ]);
+  assert.deepEqual(lines[1]?.request, { text: '{"implicit": 5000' });
+  assert.deepEqual(lines[1]?.response, { text: 'Bad Request' });
+  assert.deepEqual(lines[2]?.request, { base64: '//79' });
+});
+
+test('version strings and capability values are never changed', () => {
+  const [s] = exchanges([
+    ex('POST', '/session', { capabilities: { alwaysMatch: { 'appium:udid': 'emulator-5554' } } }, 200, {
+      value: { sessionId: SESSION, capabilities: { platformVersion: '14', deviceUDID: 'emulator-5554' } },
+    }),
+  ]);
+  assert.deepEqual(s?.request, { json: { capabilities: { alwaysMatch: { 'appium:udid': 'emulator-5554' } } } });
+  assert.deepEqual(s?.response, {
+    json: { value: { sessionId: '<session>', capabilities: { platformVersion: '14', deviceUDID: 'emulator-5554' } } },
+  });
+});
+
+test('lines are ordered by seq even if the raw trace is not', () => {
+  seq = 200;
+  const s = newSession();
+  const c = ex('GET', `/session/${SESSION}/source`, undefined, 200, { value: 'x' });
+  const lines = normalizeTrace([header, c, s]);
+  assert.deepEqual(lines.slice(1).map((l) => (l as NormalizedExchange).seq), [s.seq, c.seq]);
+});
