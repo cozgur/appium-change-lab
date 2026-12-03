@@ -18,6 +18,9 @@ export const settingsSmoke: Scenario = {
     // Settings redirects to its homepage activity; accept whichever activity it lands on.
     'appium:appWaitActivity': '*',
     'appium:noReset': true,
+    // Settings is already running in the background after boot; with noReset the driver
+    // would skip launching it (seen in the first CI run), so force a restart.
+    'appium:forceAppLaunch': true,
     'appium:newCommandTimeout': 120,
     // First-time server APK install is slow on CI emulators.
     'appium:uiautomator2ServerInstallTimeout': 180_000,
