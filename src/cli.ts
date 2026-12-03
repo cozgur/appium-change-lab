@@ -1,9 +1,11 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { SCENARIOS } from '../scenarios/index.ts';
 import { checkDeterminism } from './determinism.ts';
+import { getBuild } from './builds.ts';
 import { checkFailureEvidence } from './evidence.ts';
+import { computeVerdict, runMatrix, type VerdictFile } from './matrix.ts';
 import { RUNS_DIR } from './paths.ts';
 import { runOnce, type RunMode } from './runner.ts';
 import { assertPinnedNode, isStackId, STACK_IDS, writeStackInfo, type StackId } from './stack.ts';
@@ -28,7 +30,23 @@ const USAGE = `Usage:
   acl stack-info [--stack a|b|all]
   acl run --scenario <name> [--stack a|b|all] [--repeat n] [--no-proxy] [--out dir] [--port n]
   acl check-determinism --dir <run dir>
-  acl check-failure-evidence --dir <run dir> --scenario <name> [--stack a|b|all]`;
+  acl check-failure-evidence --dir <run dir> --scenario <name> [--stack a|b|all]
+  acl matrix --scenario <name> [--old-build b] [--new-build b] [--repeat 5] [--out dir] [--port n]
+  acl verdict --dir <run dir> --scenario <name> [--old-build b] [--new-build b]
+  acl expect-verdict --file <verdict.json> --verdict <text> [--divergence <kind>:<field>:<index>]`;
+
+function printVerdict(v: VerdictFile): void {
+  for (const [cell, c] of Object.entries(v.cells)) {
+    console.log(`  ${cell}: ${c.status} (${c.passes}/${c.runs})${c.traceConsistent ? '' : ' [traces differ between runs]'}`);
+  }
+  console.log(`  verdict: ${v.verdict}  [row: ${v.row}]`);
+  const d = v.firstDivergence;
+  if (d) {
+    console.log(`  first divergence (${d.comparison}): ${d.label} at exchange ${d.index} ${d.method} ${d.path}, ${d.field}: ${JSON.stringify(d.left)} -> ${JSON.stringify(d.right)}`);
+  }
+  for (const w of v.warnings) console.log(`  warning: ${w}`);
+  if (v.durationMs) console.log(`  duration: ${Math.round(v.durationMs / 1000)} s`);
+}
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
@@ -43,6 +61,11 @@ async function main(argv: string[]): Promise<number> {
       port: { type: 'string', default: '4723' },
       repeat: { type: 'string', default: '1' },
       proxy: { type: 'boolean', default: true },
+      'old-build': { type: 'string', default: 'system-settings' },
+      'new-build': { type: 'string', default: 'system-settings' },
+      file: { type: 'string' },
+      verdict: { type: 'string' },
+      divergence: { type: 'string' },
     },
   });
 
@@ -112,6 +135,48 @@ async function main(argv: string[]): Promise<number> {
       const checks = checkFailureEvidence(values.dir, values.scenario, parseStacks(values.stack));
       for (const c of checks) console.log(`${c.ok ? 'ok  ' : 'FAIL'} ${c.run}${c.problems.length ? `: ${c.problems.join('; ')}` : ''}`);
       return checks.length > 0 && checks.every((c) => c.ok) ? 0 : 1;
+    }
+    case 'matrix': {
+      assertPinnedNode();
+      const scenario = values.scenario ? SCENARIOS[values.scenario] : undefined;
+      if (!scenario) throw new Error(`--scenario must be one of: ${Object.keys(SCENARIOS).join(', ')}.`);
+      const repeat = parsePositiveInt('repeat', values.repeat === '1' ? '5' : values.repeat, 50);
+      const outDir = values.out ?? join(RUNS_DIR, new Date().toISOString().replace(/[:.]/g, '-'));
+      const verdict = await runMatrix({
+        scenario,
+        builds: { old: getBuild(values['old-build']), new: getBuild(values['new-build']) },
+        repeat,
+        outDir,
+        port: parsePositiveInt('port', values.port, 65535),
+        onRun: (cell, run, r) => console.log(`[${cell} ${run}] ${scenario.name}: ${r.status.toUpperCase()} (${r.durationMs} ms)${r.error ? ` error: ${r.error}` : ''}`),
+      });
+      printVerdict(verdict);
+      console.log(`verdict: ${join(outDir, scenario.name, 'verdict.json')}`);
+      return 0;
+    }
+    case 'verdict': {
+      if (!values.dir || !values.scenario) throw new Error('--dir and --scenario are required.');
+      const scenarioDir = join(values.dir, values.scenario);
+      const verdict = computeVerdict(scenarioDir, values.scenario, { old: values['old-build'], new: values['new-build'] });
+      writeFileSync(join(scenarioDir, 'verdict.json'), `${JSON.stringify(verdict, null, 2)}\n`);
+      printVerdict(verdict);
+      return 0;
+    }
+    case 'expect-verdict': {
+      if (!values.file || !values.verdict) throw new Error('--file and --verdict are required.');
+      const v = JSON.parse(readFileSync(values.file, 'utf8')) as VerdictFile;
+      const problems: string[] = [];
+      if (v.verdict !== values.verdict) problems.push(`verdict is "${v.verdict}", expected "${values.verdict}"`);
+      if (values.divergence) {
+        const [kind, field, index] = values.divergence.split(':');
+        const d = v.firstDivergence;
+        const got = d ? `${d.kind}:${d.field}:${d.index}` : 'none';
+        if (got !== `${kind}:${field}:${index}`) problems.push(`first divergence is ${got}, expected ${values.divergence}`);
+      } else if (v.firstDivergence) {
+        problems.push(`unexpected first divergence ${v.firstDivergence.kind}:${v.firstDivergence.field}:${v.firstDivergence.index}`);
+      }
+      console.log(`${problems.length ? 'FAIL' : 'ok  '} ${v.scenario}: ${v.verdict}${problems.length ? ` (${problems.join('; ')})` : ''}`);
+      return problems.length ? 1 : 0;
     }
     default:
       console.error(USAGE);

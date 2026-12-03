@@ -81,6 +81,12 @@ Measured facts take precedence over documentation. Each one gives the exact requ
   - Stack B (Appium 4.0.2): HTTP `400`, `error: "invalid argument"`, message "HTTP request body must be a JSON object".
   - This matches the guide's "POST body must be a JSON object" change ([MG#L326](https://github.com/appium/appium/blob/19b5d082d57bad563511d5120ef7fd8da63788b3/packages/appium/docs/en/guides/migrating-3-to-4.md#L326)). Before the byte-level proxy, Node's HTTP client added `Transfer-Encoding: chunked` to such a request, and stack B answered 200 through the proxy (found in the CP1 pre-tag review).
 
+- **M4 (2026-12-03, CI run 47012659519, settings-smoke).** Response to `POST /session/:id/elements`: both stacks return each element reference under both keys, but in a different key order.
+  - Stack A: `{"element-6066-11e4-a52e-4f735466cecf": …, "ELEMENT": …}`
+  - Stack B: `{"ELEMENT": …, "element-6066-11e4-a52e-4f735466cecf": …}`
+  - The order is stable across runs of each stack.
+  - It shows up in the normalized traces, since bodies are not re-serialized. It is not a divergence for the diff, which compares object values by shape with keys sorted.
+
 ### Additional guide facts relevant to scenario design (not in the brief)
 
 - Standard capability names are case-sensitive: `PlatformName` ≠ `platformName` ([MG#L270](https://github.com/appium/appium/blob/19b5d082d57bad563511d5120ef7fd8da63788b3/packages/appium/docs/en/guides/migrating-3-to-4.md#L270)).

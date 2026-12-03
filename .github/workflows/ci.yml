@@ -32,7 +32,7 @@ jobs:
 
   emulator-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -70,7 +70,7 @@ jobs:
           disable-animations: false
           script: echo "Generated AVD snapshot for caching."
 
-      - name: settings-smoke (2x proxied, 1x direct), determinism, expected-failure evidence
+      - name: CP1 gates (determinism, expected-failure evidence) and CP2 matrices with verdict checks
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: ${{ env.API_LEVEL }}
@@ -89,6 +89,10 @@ jobs:
             node src/cli.ts check-determinism --dir runs/ci
             node src/cli.ts run --scenario missing-element --stack all --out runs/ci-fail || true
             node src/cli.ts check-failure-evidence --dir runs/ci-fail --scenario missing-element
+            node src/cli.ts matrix --scenario settings-smoke --repeat 5 --out runs/matrix
+            node src/cli.ts expect-verdict --file runs/matrix/settings-smoke/verdict.json --verdict "no regression"
+            node src/cli.ts matrix --scenario firstmatch-empty --repeat 5 --out runs/matrix
+            node src/cli.ts expect-verdict --file runs/matrix/firstmatch-empty/verdict.json --verdict "no regression, behaviour change" --divergence response:status:1
 
       - name: Upload run artifacts
         if: always()

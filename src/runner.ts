@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { remote } from 'webdriverio';
-import type { Assertion, Scenario } from '../scenarios/types.ts';
+import type { Assertion, RawClient, Scenario, SessionScenario } from '../scenarios/types.ts';
+import type { Build } from './builds.ts';
 import { startAppium, type AppiumServer } from './appium-server.ts';
 import {
   APPIUM_HELPER_PACKAGES,
@@ -31,6 +32,7 @@ export interface RunFiles {
 
 export interface RunResult {
   scenario: string;
+  build?: string;
   stack: StackInfo;
   mode: RunMode;
   traceVersion?: number;
@@ -71,16 +73,72 @@ export interface RunOptions {
   runDir: string;
   port: number;
   mode: RunMode;
+  /** App build for session scenarios; its APK, if any, is passed as appium:app. */
+  build?: Build;
+}
+
+function rawClient(baseUrl: string, udid: string): RawClient {
+  return {
+    udid,
+    async request(method, path, body, headers = {}) {
+      const res = await fetch(`${baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) });
+      const text = await res.text();
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+      return { status: res.status, text, json };
+    },
+  };
+}
+
+async function runSessionScenario(
+  scenario: SessionScenario,
+  target: { hostname: string; port: number },
+  serial: string,
+  build: Build | undefined,
+  server: AppiumServer,
+  runDir: string,
+  result: RunResult,
+): Promise<void> {
+  const browser = await remote({
+    ...target,
+    path: '/',
+    logLevel: 'warn',
+    connectionRetryCount: 0,
+    // Longer than any install timeout in scenario capabilities, so the server reports first.
+    connectionRetryTimeout: 300_000,
+    capabilities: { ...scenario.capabilities, 'appium:udid': serial, ...(build?.apk ? { 'appium:app': build.apk } : {}) },
+  });
+  try {
+    result.devicePackages = await installedVersions(serial, APPIUM_HELPER_PACKAGES);
+    result.assertions = await scenario.run(browser);
+  } catch (err) {
+    result.error = errorText(err);
+  }
+  if (result.error || !result.assertions.every((a) => a.pass)) {
+    const evidence = await captureEvidence(server.url, browser.sessionId, runDir);
+    Object.assign(result.files, evidence.files);
+    if (evidence.errors.length) result.captureError = evidence.errors.join('; ');
+  }
+  try {
+    await browser.deleteSession();
+  } catch (err) {
+    result.cleanupError = errorText(err);
+  }
 }
 
 export async function runOnce(opts: RunOptions): Promise<RunResult> {
-  const { scenario, stackId, runDir, port, mode } = opts;
+  const { scenario, stackId, runDir, port, mode, build } = opts;
   mkdirSync(runDir, { recursive: true });
   const stack = collectStackInfo(stackId);
   const startedAt = new Date();
   const files: RunFiles = {};
   const result: RunResult = {
     scenario: scenario.name,
+    ...(build ? { build: build.name } : {}),
     stack,
     mode,
     runtime: { node: process.version },
@@ -126,30 +184,14 @@ export async function runOnce(opts: RunOptions): Promise<RunResult> {
       target = { hostname: proxy.host, port: proxy.port };
     }
 
-    const browser = await remote({
-      ...target,
-      path: '/',
-      logLevel: 'warn',
-      connectionRetryCount: 0,
-      // Longer than any install timeout in scenario capabilities, so the server reports first.
-      connectionRetryTimeout: 300_000,
-      capabilities: { ...scenario.capabilities, 'appium:udid': serial },
-    });
-    try {
-      result.devicePackages = await installedVersions(serial, APPIUM_HELPER_PACKAGES);
-      result.assertions = await scenario.run(browser);
-    } catch (err) {
-      result.error = errorText(err);
-    }
-    if (result.error || !result.assertions.every((a) => a.pass)) {
-      const evidence = await captureEvidence(server.url, browser.sessionId, runDir);
-      Object.assign(files, evidence.files);
-      if (evidence.errors.length) result.captureError = evidence.errors.join('; ');
-    }
-    try {
-      await browser.deleteSession();
-    } catch (err) {
-      result.cleanupError = errorText(err);
+    if (scenario.kind === 'raw') {
+      try {
+        result.assertions = await scenario.run(rawClient(`http://${target.hostname}:${target.port}`, serial));
+      } catch (err) {
+        result.error = errorText(err);
+      }
+    } else {
+      await runSessionScenario(scenario, target, serial, build, server, runDir, result);
     }
   } catch (err) {
     result.error = errorText(err);

@@ -1,4 +1,4 @@
-import type { Assertion, Scenario } from './types.ts';
+import type { Assertion, SessionScenario } from './types.ts';
 
 const SETTINGS_PACKAGE = 'com.android.settings';
 
@@ -7,7 +7,8 @@ const SETTINGS_PACKAGE = 'com.android.settings';
  * It opens a session, checks the foreground package, finds one stable home-screen
  * entry and reads the page source.
  */
-export const settingsSmoke: Scenario = {
+export const settingsSmoke: SessionScenario = {
+  kind: 'session',
   name: 'settings-smoke',
   description: 'Launch Settings, verify the foreground package and a home-screen entry.',
   resetPackages: [SETTINGS_PACKAGE],

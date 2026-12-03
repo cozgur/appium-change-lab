@@ -1,0 +1,4 @@
+{
+  "$comment": "Cross-stack differences the diff may skip when looking for the first divergence. Every rule needs a reason and a trace sample (evidence). Ignored differences are still listed in the output. Empty until a measured difference justifies a rule.",
+  "rules": []
+}

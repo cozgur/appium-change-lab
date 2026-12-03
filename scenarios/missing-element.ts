@@ -1,4 +1,4 @@
-import type { Scenario } from './types.ts';
+import type { SessionScenario } from './types.ts';
 import { settingsSmoke } from './settings-smoke.ts';
 
 /**
@@ -6,7 +6,8 @@ import { settingsSmoke } from './settings-smoke.ts';
  * evidence path (screenshot, page source, server log) runs on every stack.
  * One findElements call, no polling, so the trace stays deterministic.
  */
-export const missingElement: Scenario = {
+export const missingElement: SessionScenario = {
+  kind: 'session',
   name: 'missing-element',
   description: 'Settings is open but an element that does not exist is asserted (must fail).',
   resetPackages: settingsSmoke.resetPackages,
