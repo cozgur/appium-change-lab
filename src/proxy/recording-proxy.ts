@@ -1,7 +1,7 @@
-import { createWriteStream, type WriteStream } from 'node:fs';
-import { Agent, createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { connect, type AddressInfo, type Socket } from 'node:net';
-import type { Exchange, TraceBody, TraceHeader, TraceLine } from '../trace/types.ts';
+import { closeSync, openSync, writeSync } from 'node:fs';
+import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import type { BidiOpened, Exchange, TraceBody, TraceHeader, TraceLine } from '../trace/types.ts';
+import { BodyReader, headerValues, parseHead, requestFraming, responseFraming, rewriteHostHead, type Head } from './http1.ts';
 
 /** Request headers recorded per exchange. Everything is forwarded; only these are stored. */
 const RECORDED_REQUEST_HEADERS = ['content-type', 'origin'] as const;
@@ -28,132 +28,269 @@ export function encodeBody(buf: Buffer): TraceBody {
   return { encoding: 'base64', text: buf.toString('base64') };
 }
 
-/** Replaces only the Host header in a rawHeaders array; order, case and duplicates are kept. */
-export function rewriteHost(rawHeaders: string[], host: string): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < rawHeaders.length; i += 2) {
-    const name = rawHeaders[i] ?? '';
-    out.push(name, name.toLowerCase() === 'host' ? host : (rawHeaders[i + 1] ?? ''));
+function recordedHeaders(head: Head): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const name of RECORDED_REQUEST_HEADERS) {
+    const values = headerValues(head, name);
+    if (values.length) out[name] = values;
   }
   return out;
 }
 
-function pickRecordedHeaders(req: IncomingMessage): Record<string, string> {
-  const picked: Record<string, string> = {};
-  for (const name of RECORDED_REQUEST_HEADERS) {
-    const value = req.headers[name];
-    if (value !== undefined) picked[name] = Array.isArray(value) ? value.join(', ') : value;
-  }
-  return picked;
+interface Pending {
+  seq: number;
+  method: string;
+  path: string;
+  isUpgrade: boolean;
+  requestHeaders: Record<string, string[]>;
+  requestBody: BodyReader;
+  start: Date;
+  startNs: bigint;
+  status: number;
+  responseBody?: BodyReader;
+  responseDone: boolean;
+  recorded: boolean;
+  /** The connection's set of unrecorded exchanges; the exchange removes itself when recorded. */
+  open: Set<Pending>;
 }
 
 /**
- * Transparent reverse proxy between a WebDriver client and an Appium server.
- * Method, path, headers (except Host) and body bytes are forwarded unchanged, in both
- * directions, and one JSONL line is written per exchange. The proxy never sends
- * commands of its own. WebSocket upgrades are tunnelled and only marked.
+ * Transparent byte-level reverse proxy between a WebDriver client and an Appium server.
+ *
+ * The client's bytes are forwarded unchanged except for the value of the Host header,
+ * and the server's bytes are forwarded unchanged. Nothing is added: no Connection,
+ * Transfer-Encoding, Date or Origin header. Both directions are parsed passively
+ * to write one JSONL line per exchange. Accepted WebSocket upgrades (101) are tunnelled
+ * and marked `bidi-opened`. The proxy never sends commands of its own; it answers
+ * only when the upstream cannot be reached (502).
  */
 export async function startRecordingProxy(opts: ProxyOptions): Promise<RecordingProxy> {
   const { upstream } = opts;
   const upstreamHost = `${upstream.host}:${upstream.port}`;
-  const out: WriteStream = createWriteStream(opts.traceFile);
-  const write = (line: TraceLine) => out.write(`${JSON.stringify(line)}\n`);
+  const listenHost = opts.listenHost ?? '127.0.0.1';
+  const fd = openSync(opts.traceFile, 'w');
+  let closed = false;
+  // Synchronous writes: a line is on disk as soon as the exchange ends, and nothing is lost at close.
+  const write = (line: TraceLine) => {
+    if (!closed) writeSync(fd, `${JSON.stringify(line)}\n`);
+  };
 
   let seq = 0;
   const sockets = new Set<Socket>();
-  // Keep-alive agent: Node only adds a Connection header when the client sent none.
-  const agent = new Agent({ keepAlive: true });
+  const connections = new Set<{ pending: Pending[]; open: Set<Pending> }>();
 
-  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const mySeq = ++seq;
-    const start = new Date();
-    const startNs = process.hrtime.bigint();
-    const reqChunks: Buffer[] = [];
+  const finish = (p: Pending, proxyError?: string) => {
+    if (p.recorded) return;
+    p.recorded = true;
+    p.open.delete(p);
+    const exchange: Exchange = {
+      type: 'exchange',
+      seq: p.seq,
+      method: p.method,
+      path: p.path,
+      requestHeaders: p.requestHeaders,
+      requestBody: encodeBody(Buffer.concat(p.requestBody.payload)),
+      status: p.status,
+      responseBody: encodeBody(Buffer.concat(p.responseBody?.payload ?? [])),
+      startTime: p.start.toISOString(),
+      durationMs: Number(process.hrtime.bigint() - p.startNs) / 1e6,
+      ...(proxyError ? { proxyError } : {}),
+    };
+    write(exchange);
+  };
 
-    const upReq = httpRequest({
-      host: upstream.host,
-      port: upstream.port,
-      method: req.method,
-      path: req.url,
-      headers: rewriteHost(req.rawHeaders, upstreamHost),
-      agent,
-    });
+  const server: Server = createServer((client: Socket) => {
+    sockets.add(client);
+    const conn = { pending: [] as Pending[], open: new Set<Pending>() };
+    connections.add(conn);
+    const up = connect(upstream.port, upstream.host);
+    sockets.add(up);
 
-    req.on('data', (c: Buffer) => {
-      reqChunks.push(c);
-      upReq.write(c);
-    });
-    req.on('end', () => upReq.end());
+    let reqBuf = Buffer.alloc(0);
+    let current: Pending | undefined; // request whose body is still arriving
+    let resBuf = Buffer.alloc(0);
+    let responding: Pending | undefined; // response whose body is still arriving
+    let tunnel = false;
+    let upConnected = false;
+    let anyResponseBytes = false;
 
-    const finish = (status: number, resChunks: Buffer[], proxyError?: string) => {
-      const exchange: Exchange = {
-        type: 'exchange',
-        seq: mySeq,
-        method: req.method ?? '',
-        path: req.url ?? '',
-        requestHeaders: pickRecordedHeaders(req),
-        requestBody: encodeBody(Buffer.concat(reqChunks)),
-        status,
-        responseBody: encodeBody(Buffer.concat(resChunks)),
-        startTime: start.toISOString(),
-        durationMs: Number(process.hrtime.bigint() - startNs) / 1e6,
-        ...(proxyError ? { proxyError } : {}),
-      };
-      write(exchange);
+    const completeResponse = (p: Pending) => {
+      p.responseDone = true;
+      conn.pending.shift();
+      if (p.requestBody.done) finish(p);
     };
 
-    upReq.on('response', (upRes: IncomingMessage) => {
-      const resChunks: Buffer[] = [];
-      res.writeHead(upRes.statusCode ?? 502, upRes.statusMessage, upRes.rawHeaders);
-      upRes.on('data', (c: Buffer) => {
-        resChunks.push(c);
-        res.write(c);
-      });
-      upRes.on('end', () => {
-        res.end();
-        finish(upRes.statusCode ?? 0, resChunks);
-      });
-      upRes.on('error', (err) => {
-        res.destroy(err);
-        finish(upRes.statusCode ?? 0, resChunks, `upstream response error: ${err.message}`);
-      });
+    const pumpRequest = () => {
+      while (!tunnel && reqBuf.length) {
+        if (!current) {
+          const head = parseHead(reqBuf);
+          if (!head) return;
+          const [method = '', path = ''] = head.startLine.split(' ');
+          const isUpgrade = headerValues(head, 'upgrade').length > 0 &&
+            headerValues(head, 'connection').some((v) => /(^|,)\s*upgrade\s*(,|$)/i.test(v));
+          current = {
+            seq: ++seq,
+            method,
+            path,
+            isUpgrade,
+            requestHeaders: recordedHeaders(head),
+            requestBody: new BodyReader(isUpgrade ? { kind: 'none' } : requestFraming(head)),
+            start: new Date(),
+            startNs: process.hrtime.bigint(),
+            status: 0,
+            responseDone: false,
+            recorded: false,
+            open: conn.open,
+          };
+          conn.pending.push(current);
+          conn.open.add(current);
+          up.write(rewriteHostHead(head, upstreamHost));
+          reqBuf = reqBuf.subarray(head.length);
+        }
+        const n = current.requestBody.feed(reqBuf);
+        if (n > 0) up.write(reqBuf.subarray(0, n));
+        reqBuf = reqBuf.subarray(n);
+        if (!current.requestBody.done) return;
+        // Recorded only when both directions are complete, so an early response never truncates the request body.
+        if (current.responseDone) finish(current);
+        current = undefined;
+      }
+      if (tunnel && reqBuf.length) {
+        up.write(reqBuf);
+        reqBuf = Buffer.alloc(0);
+      }
+    };
+
+    const pumpResponse = () => {
+      while (!tunnel && resBuf.length) {
+        if (!responding) {
+          const head = parseHead(resBuf);
+          if (!head) return;
+          const p = conn.pending[0];
+          client.write(resBuf.subarray(0, head.length));
+          resBuf = resBuf.subarray(head.length);
+          if (!p) continue; // unsolicited response; forwarded, nothing to record
+          const status = Number(head.startLine.split(' ')[1] ?? 0);
+          if (status === 101 && p.isUpgrade) {
+            const marker: BidiOpened = {
+              type: 'bidi-opened',
+              seq: p.seq,
+              path: p.path,
+              status,
+              requestHeaders: p.requestHeaders,
+              startTime: p.start.toISOString(),
+            };
+            p.recorded = true;
+            p.open.delete(p);
+            write(marker);
+            conn.pending.shift();
+            tunnel = true;
+            break;
+          }
+          if (status >= 100 && status < 200) continue; // interim response; the final one follows
+          p.status = status;
+          p.responseBody = new BodyReader(responseFraming(head, p.method, status));
+          responding = p;
+        }
+        const n = responding.responseBody!.feed(resBuf);
+        if (n > 0) client.write(resBuf.subarray(0, n));
+        resBuf = resBuf.subarray(n);
+        if (!responding.responseBody!.done) return;
+        completeResponse(responding);
+        responding = undefined;
+      }
+      if (tunnel) {
+        if (resBuf.length) client.write(resBuf);
+        resBuf = Buffer.alloc(0);
+        pumpRequest();
+      }
+    };
+
+    client.on('data', (d: Buffer) => {
+      if (tunnel) {
+        up.write(d);
+        return;
+      }
+      reqBuf = Buffer.concat([reqBuf, d]);
+      try {
+        pumpRequest();
+      } catch (err) {
+        for (const p of conn.pending) finish(p, `unparseable request: ${(err as Error).message}`);
+        client.destroy();
+        up.destroy();
+      }
     });
-
-    upReq.on('error', (err) => {
-      // The upstream did not answer. Tell the client and record it; never retry.
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
-      res.end(`recording proxy: upstream error: ${err.message}`);
-      finish(502, [], err.message);
+    up.on('connect', () => {
+      upConnected = true;
     });
-  });
-
-  server.on('connection', (s) => {
-    sockets.add(s);
-    s.on('close', () => sockets.delete(s));
-  });
-
-  server.on('upgrade', (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
-    write({ type: 'bidi-opened', seq: ++seq, path: req.url ?? '', startTime: new Date().toISOString() });
-    const upSocket = connect(upstream.port, upstream.host, () => {
-      const headers = rewriteHost(req.rawHeaders, upstreamHost);
-      let preamble = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
-      for (let i = 0; i < headers.length; i += 2) preamble += `${headers[i]}: ${headers[i + 1]}\r\n`;
-      upSocket.write(`${preamble}\r\n`);
-      if (head.length) upSocket.write(head);
-      upSocket.pipe(clientSocket);
-      clientSocket.pipe(upSocket);
+    up.on('data', (d: Buffer) => {
+      anyResponseBytes = true;
+      if (tunnel) {
+        client.write(d);
+        return;
+      }
+      resBuf = Buffer.concat([resBuf, d]);
+      try {
+        pumpResponse();
+      } catch (err) {
+        for (const p of conn.pending) finish(p, `unparseable response: ${(err as Error).message}`);
+        client.destroy();
+        up.destroy();
+      }
     });
-    sockets.add(upSocket);
-    upSocket.on('close', () => sockets.delete(upSocket));
-    upSocket.on('error', () => clientSocket.destroy());
-    clientSocket.on('error', () => upSocket.destroy());
+    up.on('end', () => {
+      if (responding?.responseBody) {
+        responding.responseBody.end();
+        if (responding.responseBody.done) {
+          completeResponse(responding);
+          responding = undefined;
+        }
+      }
+      client.end();
+    });
+    up.on('error', (err) => {
+      if (!upConnected && !anyResponseBytes) {
+        // Upstream unreachable: the only case where the proxy speaks, so the client is not left hanging.
+        const body = `recording proxy: upstream error: ${err.message}`;
+        for (const p of conn.pending) {
+          p.status = 502;
+          p.responseBody = new BodyReader({ kind: 'close' });
+          p.responseBody.feed(Buffer.from(body));
+          finish(p, err.message);
+        }
+        if (!client.destroyed) {
+          client.end(`HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+        }
+        return;
+      }
+      for (const p of conn.pending) finish(p, `upstream error: ${err.message}`);
+      client.destroy();
+    });
+    const onClose = (who: string) => () => {
+      for (const p of [...conn.open]) finish(p, `${who} closed the connection before the exchange completed`);
+      connections.delete(conn);
+    };
+    client.on('close', () => {
+      onClose('client')();
+      up.destroy();
+      sockets.delete(client);
+    });
+    up.on('close', () => {
+      onClose('upstream')();
+      sockets.delete(up);
+    });
+    client.on('error', () => up.destroy());
   });
 
-  const listenHost = opts.listenHost ?? '127.0.0.1';
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, listenHost, () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, listenHost, () => resolve());
+    });
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
   const { port } = server.address() as AddressInfo;
   write({ ...opts.header, endpoints: { proxy: `${listenHost}:${port}`, server: opts.header.endpoints.server } });
 
@@ -161,10 +298,16 @@ export async function startRecordingProxy(opts: ProxyOptions): Promise<Recording
     host: listenHost,
     port,
     close: async () => {
-      for (const s of sockets) s.destroy();
-      agent.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await new Promise<void>((resolve) => out.end(resolve));
+      // Record anything still in flight before tearing down, so no exchange disappears.
+      for (const conn of connections) {
+        for (const p of [...conn.open]) finish(p, 'incomplete when the proxy was closed');
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const s of sockets) s.destroy();
+      });
+      closed = true;
+      closeSync(fd);
     },
   };
 }

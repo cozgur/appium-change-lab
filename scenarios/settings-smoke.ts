@@ -37,12 +37,12 @@ export const settingsSmoke: Scenario = {
       detail: String(currentPackage),
     });
 
-    const entry = await browser.$('android=new UiSelector().text("Network & internet")');
-    const entryShown = await entry.waitForDisplayed({ timeout: 15_000 }).then(
-      () => true,
-      () => false,
-    );
-    assertions.push({ name: 'home screen shows "Network & internet"', pass: entryShown });
+    // Server-side implicit wait: one findElements exchange however long rendering takes, so the
+    // trace does not depend on timing (client-side polling would add a variable number of finds).
+    await browser.setTimeout({ implicit: 15_000 });
+    const entries = await browser.$$('android=new UiSelector().text("Network & internet")');
+    const entryShown = entries.length > 0 && (await entries[0]!.isDisplayed());
+    assertions.push({ name: 'home screen shows "Network & internet"', pass: entryShown, detail: `${entries.length} found` });
 
     const source = await browser.getPageSource();
     assertions.push({

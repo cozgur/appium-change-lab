@@ -76,6 +76,11 @@ Measured facts take precedence over documentation. Each one gives the exact requ
     - N6: the raw page sources have the same length (44159) and the same 1859 attributes in the same order. They differ only in 64 `window-id` values and one storage text ("33% used - 5.38 GB free"). Exactly the same attributes also differ between two runs of the same stack, so N6 hides no cross-stack difference here.
   - **Caveat.** N5 and N6 replace whole payloads by design. If a stack ever returned a structurally different page source or screenshot, N5/N6 would hide it. Cross-stack payload comparison is a separate concern for CP2 (see docs/normalization.md).
 
+- **M3 (2026-12-03, local, no device needed).** `POST /session` with `Content-Type: application/json` and **no body** (no Content-Length, no Transfer-Encoding), sent over a raw socket both directly to the server and through the recording proxy. The results match between the two paths.
+  - Stack A (Appium 3.9.1): HTTP `500`, `error: "unknown error"`, message "Cannot read properties of undefined (reading 'capabilities')".
+  - Stack B (Appium 4.0.2): HTTP `400`, `error: "invalid argument"`, message "HTTP request body must be a JSON object".
+  - This matches the guide's "POST body must be a JSON object" change ([MG#L326](https://github.com/appium/appium/blob/19b5d082d57bad563511d5120ef7fd8da63788b3/packages/appium/docs/en/guides/migrating-3-to-4.md#L326)). Before the byte-level proxy, Node's HTTP client added `Transfer-Encoding: chunked` to such a request, and stack B answered 200 through the proxy (found in the CP1 pre-tag review).
+
 ### Additional guide facts relevant to scenario design (not in the brief)
 
 - Standard capability names are case-sensitive: `PlatformName` ≠ `platformName` ([MG#L270](https://github.com/appium/appium/blob/19b5d082d57bad563511d5120ef7fd8da63788b3/packages/appium/docs/en/guides/migrating-3-to-4.md#L270)).

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { remote } from 'webdriverio';
 import type { Assertion, Scenario } from '../scenarios/types.ts';
@@ -21,7 +21,8 @@ import { TRACE_VERSION } from './trace/types.ts';
 export type RunMode = 'proxy' | 'direct';
 
 export interface RunFiles {
-  serverLog: string;
+  /** Set only when the server wrote a non-empty log. */
+  serverLog?: string;
   trace?: string;
   normalizedTrace?: string;
   screenshot?: string;
@@ -48,6 +49,8 @@ export interface RunResult {
   cleanupError?: string;
   /** Failure while capturing failure evidence. */
   captureError?: string;
+  /** Failure while normalizing the raw trace; the raw trace is kept. */
+  normalizeError?: string;
   /** Paths relative to the run directory. */
   files: RunFiles;
 }
@@ -75,7 +78,7 @@ export async function runOnce(opts: RunOptions): Promise<RunResult> {
   mkdirSync(runDir, { recursive: true });
   const stack = collectStackInfo(stackId);
   const startedAt = new Date();
-  const files: RunFiles = { serverLog: 'server.log' };
+  const files: RunFiles = {};
   const result: RunResult = {
     scenario: scenario.name,
     stack,
@@ -103,14 +106,12 @@ export async function runOnce(opts: RunOptions): Promise<RunResult> {
 
     let target = { hostname: '127.0.0.1', port };
     if (mode === 'proxy') {
-      files.trace = 'trace.jsonl';
-      result.traceVersion = TRACE_VERSION;
       const [serverHost = '127.0.0.1', serverPort = String(port)] = server.endpoint.split(':');
       // The trace embeds stack.json verbatim (it is kept in sync with the lockfile by a unit test).
       const stackJson = JSON.parse(readFileSync(join(stackDir(stackId), 'stack.json'), 'utf8')) as StackInfo;
       proxy = await startRecordingProxy({
         upstream: { host: serverHost, port: Number(serverPort) },
-        traceFile: join(runDir, files.trace),
+        traceFile: join(runDir, 'trace.jsonl'),
         header: {
           type: 'header',
           traceVersion: TRACE_VERSION,
@@ -120,6 +121,8 @@ export async function runOnce(opts: RunOptions): Promise<RunResult> {
           endpoints: { server: server.endpoint },
         },
       });
+      files.trace = 'trace.jsonl';
+      result.traceVersion = TRACE_VERSION;
       target = { hostname: proxy.host, port: proxy.port };
     }
 
@@ -155,10 +158,16 @@ export async function runOnce(opts: RunOptions): Promise<RunResult> {
     if (server) await server.stop();
   }
 
+  const logPath = join(runDir, 'server.log');
+  if (existsSync(logPath) && statSync(logPath).size > 0) files.serverLog = 'server.log';
   if (files.trace) {
-    const raw = parseTrace(readFileSync(join(runDir, files.trace), 'utf8'));
-    files.normalizedTrace = 'trace.normalized.jsonl';
-    writeFileSync(join(runDir, files.normalizedTrace), serializeNormalized(normalizeTrace(raw)));
+    try {
+      const raw = parseTrace(readFileSync(join(runDir, files.trace), 'utf8'));
+      writeFileSync(join(runDir, 'trace.normalized.jsonl'), serializeNormalized(normalizeTrace(raw)));
+      files.normalizedTrace = 'trace.normalized.jsonl';
+    } catch (err) {
+      result.normalizeError = errorText(err);
+    }
   }
 
   result.status = !result.error && result.assertions.length > 0 && result.assertions.every((a) => a.pass) ? 'pass' : 'fail';

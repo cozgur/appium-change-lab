@@ -3,7 +3,7 @@ import type { StackInfo } from '../stack.ts';
 
 export const TRACE_VERSION = 1;
 
-/** A body as it went over the wire. Raw bytes are always recoverable. */
+/** A body as it went over the wire (de-chunked). Raw bytes are always recoverable. */
 export interface TraceBody {
   encoding: 'utf8' | 'base64';
   text: string;
@@ -26,20 +26,25 @@ export interface Exchange {
   seq: number;
   method: string;
   path: string;
-  requestHeaders: Record<string, string>;
+  /** Recorded request headers, every occurrence in order (from the raw header block). */
+  requestHeaders: Record<string, string[]>;
   requestBody: TraceBody;
+  /** 0 when no response status line arrived. */
   status: number;
   responseBody: TraceBody;
   startTime: string;
   durationMs: number;
+  /** Set when the exchange did not complete normally (closed early, upstream error, proxy shutdown). */
   proxyError?: string;
 }
 
-/** A WebSocket upgrade was tunnelled; BiDi frames are not recorded in trace v1. */
+/** A WebSocket upgrade the server accepted (101); the tunnel is not recorded in trace v1. */
 export interface BidiOpened {
   type: 'bidi-opened';
   seq: number;
   path: string;
+  status: number;
+  requestHeaders: Record<string, string[]>;
   startTime: string;
 }
 
