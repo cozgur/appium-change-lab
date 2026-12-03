@@ -1,0 +1,9 @@
+{
+  "name": "acl-stack-b",
+  "private": true,
+  "description": "Stack B: Appium 4 line. Used as APPIUM_HOME.",
+  "dependencies": {
+    "appium": "4.0.2",
+    "appium-uiautomator2-driver": "10.4.2"
+  }
+}

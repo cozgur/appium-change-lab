@@ -1,0 +1,32 @@
+{
+  "id": "b",
+  "appiumHome": "stacks/b",
+  "node": "24.22.2",
+  "client": {
+    "webdriverio": "10.2.0"
+  },
+  "packages": {
+    "appium": [
+      "4.0.2"
+    ],
+    "appium-uiautomator2-driver": [
+      "10.4.2"
+    ],
+    "appium-android-driver": [
+      "16.1.11"
+    ],
+    "appium-uiautomator2-server": [
+      "11.6.3"
+    ],
+    "io.appium.settings": [
+      "9.2.7"
+    ],
+    "appium-adb": [
+      "17.0.6"
+    ],
+    "appium-chromedriver": [
+      "11.2.1"
+    ]
+  },
+  "lockfileSha256": "51a19185ccd2e635dacd1537fd54a0b017586106fb4f5ce2305fe26619a003bf"
+}
