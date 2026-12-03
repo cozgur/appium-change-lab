@@ -26,7 +26,7 @@ function header(server: string): Omit<TraceHeader, 'endpoints'> & { endpoints: {
     scenario: 'proxy-unit',
     stack: { id: 'a', appiumHome: 'stacks/a', node: '24.22.2', client: {}, packages: {}, lockfileSha256: '' },
     environment: {
-      abi: '', apiLevel: '', androidRelease: '', systemImage: '', buildFingerprint: '',
+      abi: '', apiLevel: '', androidRelease: '', systemImage: '', systemImageRevision: '', buildFingerprint: '',
       buildType: '', buildTags: '', hasPlayStore: false, serial: '',
     },
     endpoints: { server },

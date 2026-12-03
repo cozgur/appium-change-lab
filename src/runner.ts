@@ -12,6 +12,7 @@ import {
   singleDeviceSerial,
   type EnvironmentFingerprint,
 } from './device.ts';
+import { captureEvidence } from './evidence.ts';
 import { normalizeTrace, parseTrace, serializeNormalized } from './normalize/normalize.ts';
 import { startRecordingProxy, type RecordingProxy } from './proxy/recording-proxy.ts';
 import { collectStackInfo, stackDir, type StackId, type StackInfo } from './stack.ts';
@@ -59,33 +60,6 @@ function errorText(err: unknown): string {
 async function resetDevice(serial: string, scenario: Scenario): Promise<void> {
   await removeAppiumHelpers(serial);
   for (const pkg of scenario.resetPackages) await forceStop(serial, pkg);
-}
-
-/**
- * Captures evidence by talking to the server directly, never through the proxy, so the
- * recorded trace contains only the scenario's own traffic.
- */
-async function captureEvidence(server: AppiumServer, sessionId: string, runDir: string, files: RunFiles): Promise<void> {
-  const get = async (path: string): Promise<string> => {
-    const res = await fetch(`${server.url}/session/${sessionId}/${path}`);
-    const body = (await res.json()) as { value?: unknown };
-    if (!res.ok || typeof body.value !== 'string') throw new Error(`GET ${path} -> HTTP ${res.status}`);
-    return body.value;
-  };
-  const errors: string[] = [];
-  try {
-    writeFileSync(join(runDir, 'screenshot.png'), Buffer.from(await get('screenshot'), 'base64'));
-    files.screenshot = 'screenshot.png';
-  } catch (err) {
-    errors.push(`screenshot: ${errorText(err)}`);
-  }
-  try {
-    writeFileSync(join(runDir, 'source.xml'), await get('source'));
-    files.source = 'source.xml';
-  } catch (err) {
-    errors.push(`source: ${errorText(err)}`);
-  }
-  if (errors.length) throw new Error(errors.join('; '));
 }
 
 export interface RunOptions {
@@ -165,11 +139,9 @@ export async function runOnce(opts: RunOptions): Promise<RunResult> {
       result.error = errorText(err);
     }
     if (result.error || !result.assertions.every((a) => a.pass)) {
-      try {
-        await captureEvidence(server, browser.sessionId, runDir, files);
-      } catch (err) {
-        result.captureError = errorText(err);
-      }
+      const evidence = await captureEvidence(server.url, browser.sessionId, runDir);
+      Object.assign(files, evidence.files);
+      if (evidence.errors.length) result.captureError = evidence.errors.join('; ');
     }
     try {
       await browser.deleteSession();

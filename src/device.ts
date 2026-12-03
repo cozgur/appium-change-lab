@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -12,6 +12,11 @@ export interface EnvironmentFingerprint {
   androidRelease: string;
   /** Derived from build props, e.g. "android-34;google_apis;x86_64". */
   systemImage: string;
+  /**
+   * Pkg.Revision of that system image in the host SDK (the device cannot report it).
+   * Valid because the emulator runs on the same host as the CLI; "unknown" otherwise.
+   */
+  systemImageRevision: string;
   buildFingerprint: string;
   buildType: string;
   buildTags: string;
@@ -65,6 +70,13 @@ async function packageInstalled(serial: string, pkg: string): Promise<boolean> {
   return (await adb(['shell', 'pm', 'list', 'packages', pkg], serial)).split('\n').some((l) => l.trim() === `package:${pkg}`);
 }
 
+/** Reads Pkg.Revision of an installed SDK system image, e.g. "14". */
+export function systemImageRevision(sdkRoot: string, apiLevel: string, flavour: string, abi: string): string {
+  const file = join(sdkRoot, 'system-images', `android-${apiLevel}`, flavour, abi, 'source.properties');
+  if (!existsSync(file)) return 'unknown';
+  return /^Pkg\.Revision=(.+)$/m.exec(readFileSync(file, 'utf8'))?.[1]?.trim() ?? 'unknown';
+}
+
 export async function environmentFingerprint(serial: string): Promise<EnvironmentFingerprint> {
   const prop = (name: string) => adb(['shell', 'getprop', name], serial);
   const [abi, apiLevel, androidRelease, buildFingerprint, productName, buildType, buildTags, hasPlayStore] = await Promise.all([
@@ -77,11 +89,13 @@ export async function environmentFingerprint(serial: string): Promise<Environmen
     prop('ro.build.tags'),
     packageInstalled(serial, 'com.android.vending'),
   ]);
+  const flavour = imageFlavour(productName, buildType, buildTags);
   return {
     abi,
     apiLevel,
     androidRelease,
-    systemImage: `android-${apiLevel};${imageFlavour(productName, buildType, buildTags)};${abi}`,
+    systemImage: `android-${apiLevel};${flavour};${abi}`,
+    systemImageRevision: systemImageRevision(androidHome(), apiLevel, flavour, abi),
     buildFingerprint,
     buildType,
     buildTags,

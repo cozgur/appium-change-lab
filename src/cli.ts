@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { SCENARIOS } from '../scenarios/index.ts';
 import { checkDeterminism } from './determinism.ts';
+import { checkFailureEvidence } from './evidence.ts';
 import { RUNS_DIR } from './paths.ts';
 import { runOnce, type RunMode } from './runner.ts';
 import { assertPinnedNode, isStackId, STACK_IDS, writeStackInfo, type StackId } from './stack.ts';
@@ -26,7 +27,8 @@ function parsePositiveInt(name: string, value: string, max: number): number {
 const USAGE = `Usage:
   acl stack-info [--stack a|b|all]
   acl run --scenario <name> [--stack a|b|all] [--repeat n] [--no-proxy] [--out dir] [--port n]
-  acl check-determinism --dir <run dir>`;
+  acl check-determinism --dir <run dir>
+  acl check-failure-evidence --dir <run dir> --scenario <name> [--stack a|b|all]`;
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
@@ -104,6 +106,12 @@ async function main(argv: string[]): Promise<number> {
         return 1;
       }
       return bad === 0 ? 0 : 1;
+    }
+    case 'check-failure-evidence': {
+      if (!values.dir || !values.scenario) throw new Error('--dir and --scenario are required.');
+      const checks = checkFailureEvidence(values.dir, values.scenario, parseStacks(values.stack));
+      for (const c of checks) console.log(`${c.ok ? 'ok  ' : 'FAIL'} ${c.run}${c.problems.length ? `: ${c.problems.join('; ')}` : ''}`);
+      return checks.length > 0 && checks.every((c) => c.ok) ? 0 : 1;
     }
     default:
       console.error(USAGE);

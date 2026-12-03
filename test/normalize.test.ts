@@ -24,6 +24,7 @@ const header: TraceHeader = {
     apiLevel: '34',
     androidRelease: '14',
     systemImage: 'android-34;google_apis;x86_64',
+    systemImageRevision: '14',
     buildFingerprint: 'fp',
     buildType: 'userdebug',
     buildTags: 'dev-keys',
@@ -182,6 +183,18 @@ test('version strings and capability values are never changed', () => {
   assert.deepEqual(s?.response, {
     json: { value: { sessionId: '<session>', capabilities: { platformVersion: '14', deviceUDID: 'emulator-5554' } } },
   });
+});
+
+test('N2: the element key constant is the W3C spec value (not imported from the code under test)', () => {
+  // https://www.w3.org/TR/webdriver2/#elements : the web element identifier.
+  assert.equal(W3C_ELEMENT_KEY, 'element-6066-11e4-a52e-4f735466cecf');
+  const [, find] = exchanges([
+    newSession(),
+    ex('POST', `/session/${SESSION}/element`, { using: 'id', value: 'x' }, 200, {
+      value: { 'element-6066-11e4-a52e-4f735466cecf': EL1 },
+    }),
+  ]);
+  assert.deepEqual(find?.response, { json: { value: { 'element-6066-11e4-a52e-4f735466cecf': '<el:1>' } } });
 });
 
 test('lines are ordered by seq even if the raw trace is not', () => {

@@ -6,7 +6,7 @@ import type { Exchange, TraceBody, TraceHeader, TraceLine } from '../trace/types
  * They never hide a difference between stacks. Cross-stack ignore rules belong to CP2.
  */
 
-export const W3C_ELEMENT_KEY = 'element-6066-11e4-a52f-4f735466cecf';
+export const W3C_ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const LEGACY_ELEMENT_KEY = 'ELEMENT';
 
 export type NormalizedBody = { json: unknown } | { text: string } | { base64: string };

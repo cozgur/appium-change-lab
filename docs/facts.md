@@ -62,6 +62,20 @@ Measured facts take precedence over documentation. Each one gives the exact requ
     "Session capabilities format must comply to the W3C standard. ..."
   - For the same run, a malformed JSON body (`{"capabilities": `) returned HTTP `400` / `invalid argument` on both stacks.
 
+- **M2 (2026-12-03, CI run 47008541581, settings-smoke, proxied run 1 of each stack).** Normalized traces of stack A and stack B compared line by line.
+  - The only differing line is **line 1, the trace's own metadata header** (`type: "header"`). It is not an HTTP header on any request or response. Its `stack` object differs as expected:
+    - `id` `"a"` / `"b"`; `appiumHome` `"stacks/a"` / `"stacks/b"`
+    - `packages`: appium `3.9.1` / `4.0.2`; uiautomator2 `8.7.3` / `10.4.2`; android-driver `14.2.5` / `16.1.11`; uiautomator2-server, io.appium.settings, appium-adb and appium-chromedriver also differ
+    - `lockfileSha256` `ddb710fb…` / `51a19185…`
+  - All 6 exchanges are identical between stacks after normalization: method, path, recorded HTTP request headers (`content-type`), request body, status and response body.
+  - What N1–N7 replaced, checked on the raw traces:
+    - N1: both stacks issue random v4-style UUID session ids.
+    - N2: both return `00000000-0000-00xx-ffff-ffff000000yy` element ids under both the W3C key and the legacy `ELEMENT` key. The value changes per run in both stacks.
+    - N3: the server is `127.0.0.1:4723` in both; the proxy port is ephemeral.
+    - N5, N7: no screenshot and no stacktrace in this scenario.
+    - N6: the raw page sources have the same length (44159) and the same 1859 attributes in the same order. They differ only in 64 `window-id` values and one storage text ("33% used - 5.38 GB free"). Exactly the same attributes also differ between two runs of the same stack, so N6 hides no cross-stack difference here.
+  - **Caveat.** N5 and N6 replace whole payloads by design. If a stack ever returned a structurally different page source or screenshot, N5/N6 would hide it. Cross-stack payload comparison is a separate concern for CP2 (see docs/normalization.md).
+
 ### Additional guide facts relevant to scenario design (not in the brief)
 
 - Standard capability names are case-sensitive: `PlatformName` ≠ `platformName` ([MG#L270](https://github.com/appium/appium/blob/19b5d082d57bad563511d5120ef7fd8da63788b3/packages/appium/docs/en/guides/migrating-3-to-4.md#L270)).
